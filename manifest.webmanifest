@@ -1,0 +1,29 @@
+{
+  "name": "Kontak — Prototype PWA",
+  "short_name": "Kontak",
+  "description": "Aplikasi kontak progresif: cepat, offline-first, dan dapat dipasang.",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0e1614",
+  "theme_color": "#0b6b53",
+  "lang": "id",
+  "dir": "ltr",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
