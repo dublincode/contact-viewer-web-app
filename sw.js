@@ -1,15 +1,16 @@
 /* Kontak PWA — Service Worker (offline-first) */
-const VERSION = 'kontak-v1.1.0';
+const VERSION = 'kontak-v1.1.1';
 const RUNTIME = 'kontak-runtime-' + VERSION;
 const CORE = [
   './',
   './index.html',
+  './style.css',
+  './app.js',
   './manifest.webmanifest',
   './icon.svg',
   './icon-maskable.svg'
 ];
 
-/* Precache aset inti saat install — tahan jika ada ikon yang belum tersedia */
 self.addEventListener('install', (e) => {
   e.waitUntil(
     caches.open(VERSION)
@@ -28,7 +29,6 @@ self.addEventListener('install', (e) => {
   );
 });
 
-/* Bersihkan cache versi lama saat aktif */
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
@@ -46,9 +46,7 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  /* --- Request satu origin --- */
   if (url.origin === self.location.origin) {
-    /* Navigasi: network-first, fallback cache (offline shell) */
     if (req.mode === 'navigate') {
       e.respondWith(
         fetch(req)
@@ -65,8 +63,6 @@ self.addEventListener('fetch', (e) => {
       );
       return;
     }
-
-    /* Aset statis: cache-first */
     e.respondWith(
       caches.match(req).then((hit) => {
         if (hit) return hit;
@@ -82,7 +78,6 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  /* --- Font Google: stale-while-revalidate --- */
   if (url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com')) {
     e.respondWith(
       caches.open(RUNTIME).then((c) =>
