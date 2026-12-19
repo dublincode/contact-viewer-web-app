@@ -1,5 +1,5 @@
 /* Kontak PWA — Service Worker (offline-first) */
-const VERSION = 'kontak-v1.1.1';
+const VERSION = 'kontak-v1.2.0';
 const RUNTIME = 'kontak-runtime-' + VERSION;
 const CORE = [
   './',
@@ -18,9 +18,7 @@ self.addEventListener('install', (e) => {
         Promise.all(
           CORE.map((url) =>
             fetch(new Request(url, { cache: 'reload' }))
-              .then((res) => {
-                if (res && res.ok) return cache.put(url, res.clone());
-              })
+              .then((res) => { if (res && res.ok) return cache.put(url, res.clone()); })
               .catch(() => null)
           )
         )
@@ -33,9 +31,7 @@ self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(
-        keys
-          .filter((k) => k !== VERSION && k !== RUNTIME)
-          .map((k) => caches.delete(k))
+        keys.filter((k) => k !== VERSION && k !== RUNTIME).map((k) => caches.delete(k))
       ))
       .then(() => self.clients.claim())
   );
@@ -57,9 +53,7 @@ self.addEventListener('fetch', (e) => {
             }
             return res;
           })
-          .catch(() =>
-            caches.match('./index.html').then((r) => r || caches.match('./'))
-          )
+          .catch(() => caches.match('./index.html').then((r) => r || caches.match('./')))
       );
       return;
     }
@@ -83,10 +77,7 @@ self.addEventListener('fetch', (e) => {
       caches.open(RUNTIME).then((c) =>
         c.match(req).then((hit) => {
           const net = fetch(req)
-            .then((res) => {
-              if (res && res.ok) c.put(req, res.clone());
-              return res;
-            })
+            .then((res) => { if (res && res.ok) c.put(req, res.clone()); return res; })
             .catch(() => hit);
           return hit || net;
         })
