@@ -1,696 +1,559 @@
-/* ================= Kontak PWA v1.2 — app.js ================= */
+/* Kontak PWA v1.3 — routing, storage, vCard, OCR demo */
 (() => {
 'use strict';
 
-/* ---------- Util ---------- */
-const $  = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const norm = (s) => String(s || '').toLowerCase();
-const digits = (v) => String(v || '').replace(/\D/g, '');
-
-let _toastT;
-const toast = (msg) => {
-  const t = $('#toast');
-  t.textContent = msg; t.classList.add('show');
-  clearTimeout(_toastT);
-  _toastT = setTimeout(() => t.classList.remove('show'), 2200);
+/* ---------- State ---------- */
+const S = {
+  contacts: [], favorites: new Set(), groups: [],
+  profile: { name: 'Saya', phone: '', email: '', photo: '' },
+  view: 'kontak', params: {}, query: '', sortAsc: true,
+  dark: localStorage.getItem('darkMode') === 'true',
+  deferred: null, formDraft: null, swStatus: ('serviceWorker' in navigator) ? 'memeriksa…' : 'tidak didukung',
 };
+const $  = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+let toastT;
+const toast = (m) => { const t = $('#toast'); t.textContent = m; t.classList.remove('hidden'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.add('hidden'), 2200); };
+const initial = (n) => (n || '?').trim().charAt(0).toUpperCase();
 
-/* ---------- State & Storage ---------- */
-const LS_KEY = 'kontak_data_v1';
-const STATE = {
-  contacts: [], favorites: new Set(),
-  tab: 'kontak', query: '', currentId: null,
-  dark: localStorage.getItem('kontak_dark') === '1',
-  installPrompt: null, prefill: null,
-};
-
-const Store = {
-  load(){
+/* ---------- Storage ---------- */
+const DB = {
+  load() {
     try {
-      const d = JSON.parse(localStorage.getItem(LS_KEY) || '{}');
-      STATE.contacts = Array.isArray(d.contacts) ? d.contacts : [];
-      STATE.favorites = new Set(d.favorites || []);
-    } catch { STATE.contacts = []; STATE.favorites = new Set(); }
+      const d = JSON.parse(localStorage.getItem('kontak_data') || '{}');
+      S.contacts = d.contacts || [];
+      S.favorites = new Set(d.favorites || []);
+      S.groups = d.groups || [];
+      S.profile = Object.assign({ name: 'Saya', phone: '', email: '', photo: '' }, d.profile || {});
+    } catch (e) { /* data rusak → mulai kosong */ }
   },
-  save(){
-    localStorage.setItem(LS_KEY, JSON.stringify({
-      contacts: STATE.contacts, favorites: [...STATE.favorites],
+  save() {
+    localStorage.setItem('kontak_data', JSON.stringify({
+      contacts: S.contacts, favorites: [...S.favorites], groups: S.groups, profile: S.profile,
     }));
   },
-  wipe(){
-    localStorage.removeItem(LS_KEY);
-    STATE.contacts = []; STATE.favorites = new Set();
-  }
+  wipe() { S.contacts = []; S.favorites = new Set(); S.groups = []; S.profile = { name: 'Saya', phone: '', email: '', photo: '' }; },
 };
 
-function seed(force = false){
-  if (force){ STATE.contacts = []; STATE.favorites = new Set(); }
-  if (STATE.contacts.length) return;
-  const add = (c) => STATE.contacts.push({ id: uid(), ...c });
-  add({ name:'Budi Santoso', phone:'+6281234567890', email:'budi@mail.com', telegram:'budisantoso', group:'Kantor' });
-  add({ name:'Siti Aminah',  phone:'+6282198765432', email:'siti@mail.com', group:'Keluarga' });
-  add({ name:'Ahmad Rizki',  phone:'+6285678901234', telegram:'+6285678901234', group:'Kantor' });
-  add({ name:'Dewi Lestari', phone:'+6287812345678', email:'dewi@mail.com', organization:'PT Maju Bersama', group:'Keluarga' });
-  STATE.favorites = new Set([STATE.contacts[0].id]);
-  Store.save();
+const SAMPLE = [
+  { name: 'Budi Santoso',  phone: '+6281234567890', email: 'budi@mail.com',  telegram: 'budisantoso', favorite: true },
+  { name: 'Siti Aminah',   phone: '+6282198765432', email: 'siti@mail.com',  group: 'Keluarga' },
+  { name: 'Ahmad Rizki',   phone: '+6285678901234', telegram: '+6285678901234', group: 'Kantor' },
+  { name: 'Dewi Lestari',  phone: '+6287812345678', email: 'dewi@mail.com',  organization: 'PT Maju', group: 'Kantor' },
+];
+function seed() {
+  S.contacts = SAMPLE.map(c => { const { favorite, ...rest } = c; return { id: uid(), ...rest }; });
+  S.favorites = new Set(S.contacts.filter((c, i) => SAMPLE[i].favorite).map(c => c.id));
+  S.groups = ['Keluarga', 'Kantor'];
+  DB.save();
 }
 
-const groups = () => {
-  const m = new Map();
-  for (const c of STATE.contacts){
-    const g = (c.group || '').trim();
-    if (!g) continue;
-    if (!m.has(g)) m.set(g, []);
-    m.get(g).push(c);
+/* ---------- Router (back button Android aman) ---------- */
+const TABS = ['kontak', 'favorit', 'grup', 'me'];
+function hashFor(view, p = {}) {
+  switch (view) {
+    case 'kontak': return '';
+    case 'favorit': return 'favorit';
+    case 'grup': return 'grup';
+    case 'grup-detail': return 'grup/' + encodeURIComponent(p.id || '');
+    case 'me': return 'me';
+    case 'detail': return 'kontak/' + (p.id || '');
+    case 'add': return 'add';
+    case 'edit': return 'edit/' + (p.id || '');
+    case 'scan': return 'scan';
+    case 'settings': return 'settings';
+    default: return '';
   }
-  return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+}
+function parseHash() {
+  const h = location.hash.replace(/^#\/?/, '');
+  if (!h) return { view: 'kontak', params: {} };
+  const [a, b] = h.split('/');
+  if (a === 'favorit') return { view: 'favorit', params: {} };
+  if (a === 'grup')    return b ? { view: 'grup-detail', params: { id: decodeURIComponent(b) } } : { view: 'grup', params: {} };
+  if (a === 'me')      return { view: 'me', params: {} };
+  if (a === 'kontak')  return { view: 'detail', params: { id: b } };
+  if (a === 'add')     return { view: 'add', params: {} };
+  if (a === 'edit')    return { view: 'edit', params: { id: b } };
+  if (a === 'scan')    return { view: 'scan', params: {} };
+  if (a === 'settings')return { view: 'settings', params: {} };
+  return { view: 'kontak', params: {} };
+}
+const Router = {
+  go(view, params = {}) {
+    const h = hashFor(view, params);
+    history.pushState({ view, params }, '', '#' + (h ? '/' + h : ''));
+    this.render(view, params);
+  },
+  render(view, params = {}) {
+    S.view = view; S.params = params;
+    const isTab = TABS.includes(view);
+    document.body.classList.toggle('nav-visible', isTab);
+    $('#bottomNav').classList.toggle('hidden', !isTab);
+    $$('#bottomNav .nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === (view === 'grup-detail' ? 'grup' : view)));
+    $('#btnBack').classList.toggle('hidden', view === 'kontak');
+    $('#btnEdit').classList.toggle('hidden', view !== 'detail');
+    $('#btnMore').classList.toggle('hidden', !(isTab || view === 'detail'));
+    $('#fab').classList.toggle('hidden', !['kontak', 'favorit', 'grup', 'grup-detail'].includes(view));
+    $('#pageTitle').textContent = ({
+      kontak: 'Kontak', favorit: 'Favorit', grup: 'Grup', 'grup-detail': params.id || 'Grup',
+      me: 'Me', detail: 'Detail Kontak', add: 'Tambah Kontak', edit: 'Edit Kontak',
+      scan: 'Scan Kartu Nama', settings: 'Pengaturan',
+    })[view] || 'Kontak';
+    $('#app').innerHTML = Views[view] ? Views[view](params) : Views.kontak();
+    if (BIND[view]) BIND[view](params);
+    $$('[data-sw-status]').forEach(el => el.textContent = S.swStatus);
+  },
+};
+window.addEventListener('popstate', (e) => {
+  if (Modal.open && !(e.state && e.state.modal)) { Modal._domHide(); return; }
+  const st = (e.state && e.state.view) ? e.state : parseHash();
+  Router.render(st.view, st.params || {});
+});
+
+/* ---------- Modal (masuk history agar back menutup modal) ---------- */
+const Modal = {
+  open: false, pushed: false,
+  show(title, html) {
+    $('#modalTitle').textContent = title;
+    $('#modalBody').innerHTML = html;
+    $('#modal').classList.remove('hidden');
+    this.open = true;
+    if (!this.pushed) { history.pushState({ view: S.view, params: S.params, modal: true }, ''); this.pushed = true; }
+  },
+  hide() { if (this.pushed) history.back(); else this._domHide(); },
+  forceHide() { this._domHide(); },
+  _domHide() { this.open = false; this.pushed = false; $('#modal').classList.add('hidden'); $('#modalBody').innerHTML = ''; },
 };
 
-/* FIX: Telegram mendukung username MAUPUN nomor */
-const tgLink = (v) => {
+/* ---------- List & pencarian ---------- */
+function filtered(list) {
+  const q = S.query.trim().toLowerCase();
+  const arr = list.filter(c => !q || (c.name || '').toLowerCase().includes(q) || (c.phone || '').includes(q) || (c.email || '').toLowerCase().includes(q) || (c.organization || '').toLowerCase().includes(q));
+  arr.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'id', { numeric: true }) * (S.sortAsc ? 1 : -1));
+  return arr;
+}
+/* BARU: subtitle = nomor · organisasi · grup → kontak bernama sama mudah dibedakan */
+function subtitle(c) {
+  return [c.phone, c.organization, c.group].filter(Boolean).join(' · ') || '—';
+}
+function itemHtml(c) {
+  const av = c.photo ? `<img src="${c.photo}" alt="">` : esc(initial(c.name));
+  return `<div class="contact-item" data-open="${c.id}">
+    <div class="avatar">${av}</div>
+    <div class="contact-info">
+      <div class="contact-name">${esc(c.name || 'Tanpa Nama')}${S.favorites.has(c.id) ? ' <span class="fav-star">★</span>' : ''}</div>
+      <div class="contact-phone">${esc(subtitle(c))}</div>
+    </div></div>`;
+}
+function groupedListHtml(arr) {
+  if (!arr.length) return `<div class="empty-state"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg><p>${S.query ? 'Tidak ada hasil untuk "' + esc(S.query) + '"' : 'Belum ada kontak'}</p></div>`;
+  let html = '', cur = '';
+  for (const c of arr) {
+    const L = initial(c.name);
+    if (L !== cur) { cur = L; html += `<div class="section-header">${esc(L)}</div>`; }
+    html += itemHtml(c);
+  }
+  return html;
+}
+function updateKontakList() {
+  const arr = filtered(S.contacts);
+  const host = $('#listHost');
+  if (host) host.innerHTML = groupedListHtml(arr);
+  const cl = $('#countLabel');
+  if (cl) cl.textContent = arr.length + ' kontak';
+  const ch = $('#sortChip');
+  if (ch) ch.textContent = S.sortAsc ? 'A→Z' : 'Z→A';
+}
+/* FIX BUG PENCARIAN: listener di level document (delegation) — tidak hilang walau view re-render */
+let searchT;
+function queueSearch(v) {
+  S.query = v;
+  clearTimeout(searchT);
+  searchT = setTimeout(updateKontakList, 120);
+}
+document.addEventListener('input',  (e) => { if (e.target && e.target.id === 'searchInput') queueSearch(e.target.value); });
+document.addEventListener('search', (e) => { if (e.target && e.target.id === 'searchInput') queueSearch(e.target.value); }); // tombol clear (×)
+
+/* ---------- Telegram: username opsional, fallback otomatis nomor HP (FIX) ---------- */
+function telegramLink(v) {
   if (!v) return '';
   const t = v.trim().replace(/^@/, '');
-  if (/^\+?\d/.test(t) && digits(t).length >= 6) return 'https://t.me/+' + digits(t);
+  if (/^\+?\d[\d\s\-()]{6,}$/.test(t)) return 'https://t.me/+' + t.replace(/\D/g, '');
   return 'https://t.me/' + encodeURIComponent(t);
-};
+}
+function telegramLinkFor(c) {
+  if (!c) return '';
+  if (c.telegram) return telegramLink(c.telegram);          // username / nomor manual
+  if (c.phone)    return 'https://t.me/+' + c.phone.replace(/\D/g, ''); // otomatis dari nomor HP
+  return '';
+}
 
-/* ---------- Router (FIX back button Android) ---------- */
-const Router = {
-  parse(){
-    const h = location.hash.replace(/^#\/?/, '');
-    const [head, ...rest] = h.split('/');
-    const param = decodeURIComponent(rest.join('/'));
-    switch (head){
-      case '':        return { view:'tab', tab:'kontak' };
-      case 't':       return { view:'tab', tab: param || 'kontak' };
-      case 'contact': return { view:'detail', id: param };
-      case 'group':   return { view:'group',  id: param };
-      case 'add':     return { view:'add' };
-      case 'edit':    return { view:'edit', id: param };
-      case 'settings':return { view:'settings' };
-      default:        return { view:'tab', tab:'kontak' };
-    }
+/* ---------- Views ---------- */
+const Views = {
+  kontak() {
+    return `<div class="search-box"><input id="searchInput" type="search" placeholder="Cari kontak..." value="${esc(S.query)}" autocomplete="off" enterkeyhint="search"></div>
+    <div class="list-meta"><span id="countLabel"></span><button id="sortChip" class="chip" data-action="sortToggle">${S.sortAsc ? 'A→Z' : 'Z→A'}</button></div>
+    <div id="listHost"></div>`;
   },
-  go(hash){ (location.hash === hash) ? render() : (location.hash = hash); },
-  init(){
-    window.addEventListener('popstate', queueRender);
-    window.addEventListener('hashchange', queueRender);
-    if (!location.hash) history.replaceState(null, '', '#/t/kontak');
-    render();
-  }
-};
-let _rq = false;
-function queueRender(){
-  if (_rq) return; _rq = true;
-  requestAnimationFrame(() => { _rq = false; render(); });
-}
-
-/* ---------- Ikon aksi ---------- */
-const ICON = {
-  phone:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24 11.36 11.36 0 0 0 3.58.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.36 11.36 0 0 0 .57 3.58 1 1 0 0 1-.25 1.01l-2.2 2.2z"/></svg>',
-  wa:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M17.47 14.38c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51l-.57-.01c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48 0 1.46 1.07 2.88 1.22 3.08.15.2 2.1 3.21 5.08 4.5.71.31 1.26.49 1.69.63.71.22 1.35.19 1.86.12.57-.09 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35zM12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2 22l5.25-1.38a9.86 9.86 0 0 0 4.79 1.22c5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2z"/></svg>',
-  tg:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z"/></svg>',
-  video:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z"/></svg>',
-  block:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 0 1-8-8c0-1.85.63-3.55 1.69-4.9L16.9 18.31A7.96 7.96 0 0 1 12 20zm6.31-3.1L7.1 5.69A7.96 7.96 0 0 1 12 4a8 8 0 0 1 8 8c0 1.85-.63 3.55-1.69 4.9z"/></svg>',
-  bell:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>',
-  clock:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z"/></svg>',
-};
-const actBtn = (action, label, svg, color) => `
-  <button class="action-btn" data-action="${action}">
-    <span class="action-icon" style="color:${color}">${svg}</span><span>${label}</span>
-  </button>`;
-const row = (label, value, href) => value ? `
-  <div class="info-row"><div class="info-label">${label}</div>
-  <div class="info-value">${href ? `<a href="${esc(href)}"${href.startsWith('http') ? ' target="_blank" rel="noopener"' : ''}>${esc(value)}</a>` : esc(value)}</div></div>` : '';
-
-/* ---------- Render dispatcher ---------- */
-function titleFor(r){
-  switch (r.view){
-    case 'tab': return r.tab === 'me' ? 'Me' : r.tab === 'favorit' ? 'Favorit' : r.tab === 'grup' ? 'Grup' : 'Kontak';
-    case 'group': return r.id || 'Grup';
-    case 'detail': { const c = STATE.contacts.find(x => x.id === r.id); return c ? (c.name || 'Detail') : 'Detail'; }
-    case 'add': return 'Tambah Kontak';
-    case 'edit': return 'Edit Kontak';
-    case 'settings': return 'Pengaturan & Data';
-  }
-  return 'Kontak';
-}
-
-function render(){
-  const route = Router.parse();
-  const app = $('#app');
-  const isTab = route.view === 'tab';
-
-  $('#btnBack').classList.toggle('hidden', isTab);
-  $('#btnEdit').classList.toggle('hidden', route.view !== 'detail');
-  $('#pageTitle').textContent = titleFor(route);
-  $('#tabbar').classList.toggle('hidden', !isTab);
-  $('#fab').classList.toggle('hidden', !(isTab && route.tab !== 'me'));
-  $$('#tabbar .tab').forEach(b => b.classList.toggle('active', isTab && b.dataset.tab === route.tab));
-
-  STATE.tab = isTab ? route.tab : STATE.tab;
-  STATE.currentId = route.id || null;
-
-  switch (route.view){
-    case 'tab':
-      if (route.tab === 'favorit') renderFavorit(app);
-      else if (route.tab === 'grup') renderGrup(app);
-      else if (route.tab === 'me') renderMe(app);
-      else renderKontak(app);
-      break;
-    case 'group': renderGroupDetail(app, route.id); break;
-    case 'detail': renderDetail(app, route.id); break;
-    case 'add': renderForm(app, null); break;
-    case 'edit': renderForm(app, route.id); break;
-    case 'settings': renderSettings(app); break;
-  }
-  app.scrollTop = 0;
-}
-
-/* ---------- Tab Kontak ----------
-   FIX BUG KEYBOARD: input search TIDAK ikut di-rebuild saat mengetik.
-   Hanya #listWrap yang di-render ulang (debounce 120ms). */
-function renderKontak(app){
-  app.innerHTML = `
-    <div class="search-box">
-      <input id="searchInput" type="search" placeholder="Cari kontak..."
-             autocomplete="off" enterkeyhint="search" />
-    </div>
-    <div id="listWrap"></div>`;
-  const input = $('#searchInput');
-  input.value = STATE.query;
-  paintKontakList();
-  let t;
-  input.addEventListener('input', () => {
-    STATE.query = input.value;
-    clearTimeout(t);
-    t = setTimeout(paintKontakList, 120);
-  }, { passive: true });
-}
-function filteredContacts(){
-  const q = STATE.query.trim().toLowerCase();
-  let list = STATE.contacts.slice();
-  if (q) list = list.filter(c =>
-    norm(c.name).includes(q) || digits(c.phone).includes(digits(q)) || norm(c.email).includes(q));
-  return list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-}
-function paintKontakList(){
-  const wrap = $('#listWrap');
-  if (!wrap) return;
-  wrap.innerHTML = contactListHtml(filteredContacts(), 'Belum ada kontak');
-  bindList(wrap);
-}
-function avatarHtml(c, cls = 'avatar'){
-  const initial = (c.name || '?').trim().charAt(0).toUpperCase() || '?';
-  return `<div class="${cls}">${c.photo ? `<img src="${c.photo}" alt="" loading="lazy">` : esc(initial)}</div>`;
-}
-function contactListHtml(list, empty = 'Belum ada kontak'){
-  if (!list.length) return `<div class="empty-state"><p>${empty}</p></div>`;
-  return `<ul class="contact-list">` + list.map(c => `
-    <li class="contact-item" data-id="${c.id}">
-      ${avatarHtml(c)}
-      <div class="contact-info">
-        <div class="contact-name">${esc(c.name || 'Tanpa Nama')}${STATE.favorites.has(c.id) ? ' <span class="fav-star">★</span>' : ''}</div>
-        <div class="contact-phone">${esc(c.phone || '—')}${c.group ? ' · ' + esc(c.group) : ''}</div>
+  favorit() {
+    const arr = filtered(S.contacts.filter(c => S.favorites.has(c.id)));
+    return `<div class="list-meta"><span>${arr.length} favorit</span></div>` +
+      (arr.length ? arr.map(itemHtml).join('') :
+       `<div class="empty-state"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg><p>Belum ada favorit</p><p style="font-size:13px;margin-top:6px">Tandai kontak lewat tombol ☆ di halaman detail</p></div>`);
+  },
+  grup() {
+    const count = {};
+    S.contacts.forEach(c => { if (c.group) count[c.group] = (count[c.group] || 0) + 1; });
+    const names = [...new Set([...S.groups, ...Object.keys(count)])].sort();
+    return `<div class="list-meta"><span>${names.length} grup</span><button class="chip" data-action="newGroup">+ Grup baru</button></div>` +
+      (names.length ? names.map(g => `
+        <div class="contact-item" data-action="openGroup" data-value="${esc(g)}">
+          <div class="avatar" style="background:#64748b"><svg viewBox="0 0 24 24" width="22" height="22"><path fill="#fff" d="M16 11c1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 3-1.34 3-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg></div>
+          <div class="contact-info"><div class="contact-name">${esc(g)}</div><div class="contact-phone">${count[g] || 0} anggota</div></div>
+        </div>`).join('') :
+       `<div class="empty-state"><p>Belum ada grup</p><p style="font-size:13px;margin-top:6px">Isi field "Grup" saat menambah kontak, atau buat grup baru</p></div>`);
+  },
+  'grup-detail'(p) {
+    const arr = filtered(S.contacts.filter(c => c.group === p.id));
+    return `<div class="list-meta"><span>${arr.length} anggota</span></div>` +
+      (arr.length ? arr.map(itemHtml).join('') : `<div class="empty-state"><p>Grup ini belum punya anggota</p></div>`);
+  },
+  me() {
+    const p = S.profile;
+    const av = p.photo ? `<img src="${p.photo}" alt="">` : esc(initial(p.name));
+    return `<div class="profile-card" data-action="editProfile">
+      <div class="avatar">${av}</div>
+      <div style="flex:1;min-width:0">
+        <div class="p-name">${esc(p.name || 'Saya')}</div>
+        <div class="p-hint">${esc(p.phone || p.email || 'Ketuk ✏ untuk melengkapi profil')}</div>
       </div>
-    </li>`).join('') + `</ul>`;
-}
-function bindList(scope){
-  $$('.contact-item', scope).forEach(el =>
-    el.addEventListener('click', () => Router.go('#/contact/' + el.dataset.id), { passive: true }));
-}
-
-/* ---------- Tab Favorit ---------- */
-function renderFavorit(app){
-  const list = STATE.contacts.filter(c => STATE.favorites.has(c.id))
-    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  app.innerHTML = `<div id="listWrap">` + (list.length ? contactListHtml(list)
-    : `<div class="empty-state"><p>Belum ada favorit</p><p class="muted small">Ketuk ☆ pada halaman detail kontak untuk menandai.</p></div>`) + `</div>`;
-  bindList(app);
-}
-
-/* ---------- Tab Grup ---------- */
-function renderGrup(app){
-  const gs = groups();
-  app.innerHTML = gs.length
-    ? `<ul class="contact-list">` + gs.map(([name, members]) => `
-        <li class="contact-item" data-group="${esc(name)}">
-          <div class="avatar group-avatar">${esc(name.charAt(0).toUpperCase())}</div>
-          <div class="contact-info">
-            <div class="contact-name">${esc(name)}</div>
-            <div class="contact-phone">${members.length} kontak</div>
-          </div>
-        </li>`).join('') + `</ul>`
-    : `<div class="empty-state"><p>Belum ada grup</p><p class="muted small">Grup terbentuk otomatis dari field "Grup" pada kontak.</p></div>`;
-  $$('[data-group]', app).forEach(el =>
-    el.addEventListener('click', () => Router.go('#/group/' + encodeURIComponent(el.dataset.group)), { passive: true }));
-}
-function renderGroupDetail(app, name){
-  const members = STATE.contacts.filter(c => (c.group || '').trim() === name);
-  app.innerHTML = `<div id="listWrap">${contactListHtml(members, 'Grup kosong')}</div>`;
-  bindList(app);
-}
-
-/* ---------- Tab Me ---------- */
-function renderMe(app){
-  const gs = groups();
-  app.innerHTML = `
-    <div class="profile-head">
-      <div class="detail-avatar me-avatar">ME</div>
-      <div class="detail-name">Saya</div>
-      <div class="muted small">Ketuk ✏ untuk melengkapi profil</div>
     </div>
-    <div class="stats">
-      <div class="stat"><b>${STATE.contacts.length}</b><span>Kontak</span></div>
-      <div class="stat"><b>${STATE.favorites.size}</b><span>Favorit</span></div>
-      <div class="stat"><b>${gs.length}</b><span>Grup</span></div>
+    <div class="stats-row">
+      <div class="stat"><b>${S.contacts.length}</b><span>Kontak</span></div>
+      <div class="stat"><b>${S.favorites.size}</b><span>Favorit</span></div>
+      <div class="stat"><b>${new Set([...S.groups, ...S.contacts.map(c => c.group).filter(Boolean)]).size}</b><span>Grup</span></div>
     </div>
-    <ul class="menu-list">
-      <li class="menu-item" data-act="dark">🌙 Mode Gelap<span class="push muted small">${STATE.dark ? 'aktif' : 'nonaktif'}</span></li>
-      <li class="menu-item" data-act="install">📲 Pasang Aplikasi</li>
-      <li class="menu-item" data-act="export">📤 Ekspor Kontak<span class="push muted small">.vcf</span></li>
-      <li class="menu-item" data-act="sync">☁️ Sinkron dari Akun<span class="push muted small">Google · iCloud</span></li>
-      <li class="menu-item" data-act="settings">⚙️ Pengaturan & Data</li>
-      <li class="menu-item" data-act="sw">🛰️ Service Worker<span class="push muted small" id="swStatus">memeriksa…</span></li>
+    <ul class="menu-list" style="margin-top:10px">
+      <li class="menu-item" data-action="toggleDark"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8A9.06 9.06 0 0 0 12 3z"/></svg><div>Mode Gelap<span class="desc">Nyaman untuk malam hari</span></div><span class="muted">${S.dark ? '✓ aktif' : ''}</span></li>
+      <li class="menu-item" data-action="install"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/></svg><div>Pasang Aplikasi<span class="desc">Jalankan seperti aplikasi native</span></div></li>
+      <li class="menu-item" data-action="export"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg><div>Ekspor Kontak<span class="desc">Unduh semua sebagai file .vcf</span></div></li>
+      <li class="menu-item" data-action="sync"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg><div>Sinkron dari Akun<span class="desc">Google · iCloud · Exchange (demo)</span></div></li>
+      <li class="menu-item" data-action="openSettings"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M19.14 12.94a7.07 7.07 0 0 0 .06-.94 7.07 7.07 0 0 0-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.59.24-1.13.56-1.62.94l-2.39-.96a.5.5 0 0 0-.61.22L2.61 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.07 7.07 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.14.24.42.34.61.22l2.39-.96c.49.38 1.03.7 1.62.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54a7.03 7.03 0 0 0 1.62-.94l2.39.96c.24.1.5 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg><div>Pengaturan & Data<span class="desc">Impor, reset, status PWA</span></div></li>
     </ul>`;
-  bindMenu(app);
-  updateSwStatus();
-}
-
-/* ---------- Detail ---------- */
-function renderDetail(app, id){
-  const c = STATE.contacts.find(x => x.id === id);
-  if (!c){ app.innerHTML = `<div class="empty-state"><p>Kontak tidak ditemukan</p></div>`; return; }
-  const fav = STATE.favorites.has(id);
-  const tg = c.telegram ? tgLink(c.telegram) : '';
-  app.innerHTML = `
-    <div class="detail-header">
-      ${avatarHtml(c, 'detail-avatar')}
-      <div class="detail-name">${esc(c.name || 'Tanpa Nama')}${c.blocked ? ' 🚫' : ''}</div>
-      ${c.organization ? `<div class="muted small">${esc(c.organization)}</div>` : ''}
-    </div>
+  },
+  detail(p) {
+    const c = S.contacts.find(x => x.id === p.id);
+    if (!c) return `<div class="empty-state"><p>Kontak tidak ditemukan</p></div>`;
+    const av = c.photo ? `<img src="${c.photo}" alt="">` : esc(initial(c.name));
+    const tg = telegramLinkFor(c);   // BARU: selalu ada selama ada nomor HP
+    const act = (a, v, color, label, path) => `
+      <button class="action-btn" data-action="${a}" data-value="${esc(v)}">
+        <span class="action-icon" style="color:${color}"><svg viewBox="0 0 24 24"><path fill="currentColor" d="${path}"/></svg></span>${label}</button>`;
+    return `<div class="detail-header"><div class="detail-avatar">${av}</div>
+      <div class="detail-name">${esc(c.name || 'Tanpa Nama')}</div>
+      ${c.organization ? `<div style="color:var(--text-muted);margin-top:4px">${esc(c.organization)}</div>` : ''}</div>
     <div class="action-row">
-      ${c.phone ? actBtn('call', 'Telepon', ICON.phone, '#0f766e') : ''}
-      ${c.phone ? actBtn('wa', 'WhatsApp', ICON.wa, '#25D366') : ''}
-      ${tg ? actBtn('tg', 'Telegram', ICON.tg, '#0088cc') : ''}
-      ${c.phone ? actBtn('video', 'Video', ICON.video, '#ea4335') : ''}
+      ${c.phone ? act('call', c.phone, '#0f766e', 'Telepon', 'M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24 11.36 11.36 0 0 0 3.58.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.36 11.36 0 0 0 .57 3.58 1 1 0 0 1-.25 1.01l-2.2 2.2z') : ''}
+      ${c.phone ? act('wa', c.phone, '#25D366', 'WhatsApp', 'M17.47 14.38c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51l-.57-.01c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48 0 1.46 1.07 2.88 1.22 3.08.15.2 2.1 3.21 5.08 4.5.71.31 1.26.49 1.69.63.71.22 1.35.19 1.86.12.57-.09 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35zM12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2 22l5.25-1.38a9.86 9.86 0 0 0 4.79 1.22c5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2z') : ''}
+      ${tg ? act('telegram', tg, '#0088cc', 'Telegram', 'M9.78 18.65l.28-4.23 7.68-6.92c.34-.31-.07-.46-.52-.19L7.74 13.3 3.64 12c-.88-.25-.89-.86.2-1.3l15.97-6.16c.73-.33 1.43.18 1.15 1.3l-2.72 12.81c-.19.91-.74 1.13-1.5.71L12.6 16.3l-1.99 1.93c-.23.23-.42.42-.83.42z') : ''}
+      ${c.phone ? act('video', c.phone, '#ea4335', 'Video', 'M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z') : ''}
     </div>
-    <div class="action-row secondary">
-      ${actBtn('block', c.blocked ? 'Buka Blokir' : 'Blokir', ICON.block, '#64748b')}
-      ${actBtn('notif', 'Notif', ICON.bell, '#64748b')}
-      ${actBtn('remind', 'Ingatkan', ICON.clock, '#64748b')}
+    <div class="action-row" style="padding-top:0">
+      ${act('demo', '', '#64748b', 'Blokir', 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zM4 12c0-4.42 3.58-8 8-8 1.85 0 3.55.63 4.9 1.69L5.69 16.9A7.96 7.96 0 0 1 4 12zm8 8c-1.85 0-3.55-.63-4.9-1.69L18.31 7.1A7.96 7.96 0 0 1 20 12c0 4.42-3.58 8-8 8z')}
+      ${act('demo', '', '#64748b', 'Notif', 'M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z')}
+      ${act('demo', '', '#64748b', 'Ingatkan', 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z')}
     </div>
-    <div class="center">
-      <button class="chip-btn" data-action="fav">${fav ? '★ Favorit' : '☆ Tandai favorit'}</button>
+    <div class="center" style="padding:4px 0 12px">
+      <button class="btn btn-secondary" data-action="fav" style="width:auto">${S.favorites.has(c.id) ? '★ Hapus Favorit' : '☆ Tandai favorit'}</button>
     </div>
     <div class="info-card">
-      ${row('Nomor HP', c.phone, c.phone ? 'tel:' + c.phone : '')}
-      ${row('Email', c.email, c.email ? 'mailto:' + c.email : '')}
-      ${row('Telegram', c.telegram, tg)}
-      ${row('Organisasi', c.organization)}
-      ${row('Alamat', c.address)}
-      ${row('Lokasi', c.location)}
-      ${row('Grup', c.group)}
+      ${c.phone ? `<div class="info-row"><div class="info-label">Nomor HP</div><div class="info-value"><a href="tel:${esc(c.phone)}">${esc(c.phone)}</a></div></div>` : ''}
+      ${c.email ? `<div class="info-row"><div class="info-label">Email</div><div class="info-value"><a href="mailto:${esc(c.email)}">${esc(c.email)}</a></div></div>` : ''}
+      ${tg ? `<div class="info-row"><div class="info-label">Telegram</div><div class="info-value"><a href="${esc(tg)}" target="_blank" rel="noopener">${esc(c.telegram || c.phone)}${c.telegram ? '' : ' <span class="muted-inline">(otomatis dari nomor HP)</span>'}</a></div></div>` : ''}
+      ${c.organization ? `<div class="info-row"><div class="info-label">Organisasi</div><div class="info-value">${esc(c.organization)}</div></div>` : ''}
+      ${c.address ? `<div class="info-row"><div class="info-label">Alamat</div><div class="info-value">${esc(c.address)}</div></div>` : ''}
+      ${c.group ? `<div class="info-row"><div class="info-label">Grup</div><div class="info-value">${esc(c.group)}</div></div>` : ''}
     </div>
-    <div class="pad"><button class="btn btn-danger" data-action="delete">Hapus Kontak</button></div>`;
-
-  $$('[data-action]', app).forEach(btn => btn.addEventListener('click', () => {
-    const a = btn.dataset.action;
-    if (a === 'call') location.href = 'tel:' + c.phone;
-    else if (a === 'wa') window.open('https://wa.me/' + digits(c.phone), '_blank');
-    else if (a === 'tg') window.open(tg, '_blank');
-    else if (a === 'video') toast('Panggilan video (demo MVP)');
-    else if (a === 'block'){ c.blocked = !c.blocked; Store.save(); toast(c.blocked ? 'Kontak diblokir' : 'Blokir dibuka'); render(); }
-    else if (a === 'notif') toast('Notif untuk kontak ini (demo)');
-    else if (a === 'remind') toast('Pengingat (demo)');
-    else if (a === 'fav') toggleFav(id);
-    else if (a === 'delete'){
-      if (confirm('Hapus kontak ini?')){
-        STATE.contacts = STATE.contacts.filter(x => x.id !== id);
-        STATE.favorites.delete(id);
-        Store.save(); toast('Kontak dihapus'); history.back();
-      }
-    }
-  }, { passive: true }));
-}
-function toggleFav(id){
-  STATE.favorites.has(id) ? STATE.favorites.delete(id) : STATE.favorites.add(id);
-  Store.save();
-  toast(STATE.favorites.has(id) ? 'Ditandai favorit' : 'Dihapus dari favorit');
-  render();
-}
-
-/* ---------- Form Add/Edit ---------- */
-const field = (label, name, type, value, req = false, rows = 0) => `
-  <div class="form-group"><label>${label}${req ? ' *' : ''}</label>
-  ${rows ? `<textarea name="${name}" rows="${rows}">${esc(value || '')}</textarea>`
-         : `<input name="${name}" type="${type}" ${req ? 'required' : ''} value="${esc(value || '')}">`}
-  </div>`;
-
-function renderForm(app, id){
-  const c = id ? (STATE.contacts.find(x => x.id === id) || {}) : (STATE.prefill || {});
-  STATE.prefill = null;
-  const gs = groups().map(g => g[0]);
-  app.innerHTML = `
-    <form id="cForm" class="pad">
-      ${field('Nama', 'name', 'text', c.name, true)}
-      ${field('Nomor HP', 'phone', 'tel', c.phone)}
-      ${field('Email', 'email', 'email', c.email)}
-      ${field('Telegram (username / nomor)', 'telegram', 'text', c.telegram)}
-      ${field('Organisasi', 'organization', 'text', c.organization)}
-      ${field('Alamat', 'address', 'text', c.address)}
-      ${field('Lokasi', 'location', 'text', c.location)}
-      <div class="form-group"><label>Grup</label>
-        <input name="group" type="text" list="gl" value="${esc(c.group || '')}">
-        <datalist id="gl">${gs.map(g => `<option value="${esc(g)}">`).join('')}</datalist>
-      </div>
-      <div class="form-group"><label>Foto</label>
-        ${c.photo ? `<img class="thumb" src="${c.photo}" alt="">` : ''}
-        <input name="photo" type="file" accept="image/*">
-      </div>
-      <button class="btn btn-primary" type="submit">Simpan</button>
-      <button class="btn btn-secondary" type="button" id="btnCancel">Batal</button>
+    <div style="padding:6px 16px 24px"><button class="btn btn-danger" data-action="delete" style="width:100%">Hapus Kontak</button></div>`;
+  },
+  add()  { return Views._form(null); },
+  edit(p){ return p.id === 'me' ? Views._form('me') : Views._form(S.contacts.find(c => c.id === p.id)); },
+  _form(src) {
+    const d = src || S.formDraft || {};
+    const isMe = src === 'me';
+    const v = (k) => esc(isMe ? (S.profile[k] || '') : (d[k] || ''));
+    return `<form id="contactForm" class="form-wrap">
+      ${(!src && S.formDraft) ? '<div class="draft-note">📇 Field terisi otomatis dari hasil OCR (demo). Silakan koreksi sebelum menyimpan.</div>' : ''}
+      <div class="form-group"><label>${isMe ? 'Nama' : 'Nama *'}</label><input name="name" ${isMe ? '' : 'required'} value="${v('name')}" /></div>
+      <div class="form-group"><label>Nomor HP</label><input name="phone" type="tel" value="${v('phone')}" /></div>
+      <div class="form-group"><label>Email</label><input name="email" type="email" value="${v('email')}" /></div>
+      ${isMe ? '' : `<div class="form-group"><label>Telegram (username, opsional)</label><input name="telegram" placeholder="@username" value="${v('telegram')}" /><small class="field-hint">Kosongkan → tombol Telegram otomatis memakai nomor HP (t.me/+62…).</small></div>`}
+      ${isMe ? '' : `<div class="form-group"><label>Organisasi</label><input name="organization" value="${v('organization')}" /><small class="field-hint">Tampil di daftar kontak untuk membedakan nama sama.</small></div>`}
+      ${isMe ? '' : `<div class="form-group"><label>Alamat</label><textarea name="address" rows="2">${v('address')}</textarea></div>`}
+      ${isMe ? '' : `<div class="form-group"><label>Grup</label><input name="group" list="groupList" value="${v('group')}" /><datalist id="groupList">${S.groups.map(g => `<option value="${esc(g)}">`).join('')}</datalist></div>`}
+      <div class="form-group"><label>Foto</label><input name="photo" type="file" accept="image/*" />${d.photo ? `<div style="margin-top:8px"><img src="${d.photo}" style="width:84px;height:84px;object-fit:cover;border-radius:50%"></div>` : ''}</div>
+      <button type="submit" class="btn btn-primary">Simpan</button>
+      <button type="button" class="btn btn-secondary" style="width:100%;margin-top:8px" data-action="cancel">Batal</button>
     </form>`;
+  },
+  scan() {
+    return `<div class="scan-wrap">
+      <div class="scan-preview" id="scanPreview">📇<span>Belum ada gambar — kartu akan muncul di sini</span></div>
+      <div class="scan-status" id="scanStatus">Foto atau pilih gambar kartu nama — OCR akan mengisi field otomatis.</div>
+      <button class="btn btn-primary" data-action="scanPick">Ambil / Pilih Foto Kartu</button>
+    </div>`;
+  },
+  settings() {
+    const row = (a, icon, title, desc, extra = '') => `<li class="menu-item" ${a ? `data-action="${a}"` : ''}><svg viewBox="0 0 24 24"><path fill="currentColor" d="${icon}"/></svg><div>${title}${desc ? `<span class="desc">${desc}</span>` : ''}</div>${extra}</li>`;
+    return `<ul class="menu-list">
+      ${row('toggleDark', 'M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8A9.06 9.06 0 0 0 12 3z', '🌙 Mode Gelap', '', `<span class="muted">${S.dark ? '✓' : ''}</span>`)}
+      ${row('install', 'M17 1.01L7 1c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z', '📲 Pasang Aplikasi', 'install')}
+      ${row('export', 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z', '📤 Ekspor semua (.vcf)', 'unduh')}
+      ${row('import', 'M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z', '📥 Impor dari file (.vcf)', 'pilih file')}
+      ${row('seed', 'M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z', '♻️ Muat ulang data contoh', 'reset')}
+      ${row('reset', 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z', '🗑️ Hapus SEMUA data', 'kontak, favorit, grup, profil').replace('class="menu-item"', 'class="menu-item danger"')}
+      ${row('about', 'M11 7h2v2h-2V7zm0 4h2v6h-2v-6zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z', 'ℹ️ Tentang aplikasi', 'info')}
+      ${row('', 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z', '🛰️ Service Worker', '', '<span class="muted" data-sw-status>—</span>')}
+      ${row('', 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z', 'ℹ️ Versi', '', '<span class="muted">1.3.0</span>')}
+    </ul>`;
+  },
+};
 
-  $('#btnCancel').addEventListener('click', () => history.back(), { passive: true });
-  $('#cForm').addEventListener('submit', (e) => {
+/* ---------- Bind per-view ---------- */
+const BIND = {
+  kontak() { updateKontakList(); },   // listener search sudah global (delegation)
+  add()    { bindForm(null); S.formDraft = null; },
+  edit(p)  { bindForm(p.id); },
+};
+function bindForm(id) {
+  $('#contactForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const data = {};
-    for (const [k, v] of fd.entries()) if (k !== 'photo' && String(v).trim()) data[k] = String(v).trim();
+    ['name','phone','email','telegram','organization','address','group'].forEach(k => {
+      const val = fd.get(k);
+      if (val !== null) data[k] = String(val).trim();
+    });
     const file = fd.get('photo');
     const finish = (photo) => {
       if (photo) data.photo = photo;
-      if (id){
-        const i = STATE.contacts.findIndex(x => x.id === id);
-        if (i > -1) STATE.contacts[i] = { ...STATE.contacts[i], ...data };
-        toast('Perubahan disimpan');
+      if (id === 'me') {
+        Object.assign(S.profile, data);
+        toast('Profil disimpan'); DB.save(); Router.go('me');
+      } else if (id) {
+        const c = S.contacts.find(x => x.id === id);
+        if (c) Object.assign(c, data);
+        if (data.group && !S.groups.includes(data.group)) S.groups.push(data.group);
+        toast('Kontak diperbarui'); DB.save(); Router.go('detail', { id });
       } else {
-        STATE.contacts.push({ id: uid(), ...data });
-        toast('Kontak ditambahkan');
+        S.contacts.push({ id: uid(), ...data });
+        if (data.group && !S.groups.includes(data.group)) S.groups.push(data.group);
+        toast('Kontak ditambahkan'); DB.save(); Router.go('kontak');
       }
-      Store.save();
-      history.back();
     };
-    if (file && file.size) shrinkImage(file).then(finish);
+    if (file && file.size) { const r = new FileReader(); r.onload = () => finish(r.result); r.readAsDataURL(file); }
     else finish(null);
   });
 }
-/* Kompres foto agar localStorage hemat & render cepat */
-function shrinkImage(file, max = 256){
-  return new Promise((res) => {
-    const rd = new FileReader();
-    rd.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const scale = Math.min(1, max / Math.max(img.width, img.height));
-        const cv = document.createElement('canvas');
-        cv.width = Math.round(img.width * scale);
-        cv.height = Math.round(img.height * scale);
-        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
-        res(cv.toDataURL('image/jpeg', 0.82));
-      };
-      img.onerror = () => res(null);
-      img.src = rd.result;
-    };
-    rd.onerror = () => res(null);
-    rd.readAsDataURL(file);
-  });
-}
 
-/* ---------- Settings ---------- */
-function renderSettings(app){
-  app.innerHTML = `
-    <ul class="menu-list">
-      <li class="menu-item" data-act="dark">🌙 Mode Gelap<span class="push muted small">${STATE.dark ? 'aktif' : ''}</span></li>
-      <li class="menu-item" data-act="install">📲 Pasang Aplikasi</li>
-      <li class="menu-item" data-act="export">📤 Ekspor semua (.vcf)</li>
-      <li class="menu-item" data-act="import">📥 Impor dari file (.vcf)</li>
-      <li class="menu-item" data-act="seed">♻️ Muat ulang data contoh</li>
-      <li class="menu-item danger" data-act="reset">🗑️ Hapus semua data</li>
-      <li class="menu-item" data-act="about">ℹ️ Tentang aplikasi</li>
-      <li class="menu-item" data-act="sw">🛰️ Service Worker<span class="push muted small" id="swStatus">—</span></li>
-      <li class="menu-item">ℹ️ Versi<span class="push muted small">1.2.0</span></li>
-    </ul>`;
-  bindMenu(app);
-  updateSwStatus();
-}
-function bindMenu(scope){
-  $$('[data-act]', scope).forEach(el =>
-    el.addEventListener('click', () => act(el.dataset.act), { passive: true }));
-}
-function act(a){
-  switch (a){
-    case 'dark':
-      STATE.dark = !STATE.dark;
-      localStorage.setItem('kontak_dark', STATE.dark ? '1' : '0');
-      document.body.classList.toggle('dark', STATE.dark);
-      render(); break;
-    case 'install': doInstall(); break;
-    case 'export': VCard.exportAll(); break;
-    case 'import': $('#importFile').click(); break;
-    case 'seed': seed(true); toast('Data contoh dimuat ulang'); Router.go('#/t/kontak'); break;
-    case 'reset': confirmReset(); break;
-    case 'about': Sheet.open('Tentang Kontak', `
-      <p class="small">Prototype PWA aplikasi kontak. Semua data disimpan di localStorage perangkatmu — tidak dikirim ke server mana pun.</p>
-      <p class="small muted" style="margin-top:8px">Fitur Scan Kartu Nama dan Sinkron Akun adalah simulasi untuk keperluan MVP.</p>
-      <p class="small muted" style="margin-top:12px">Versi 1.2.0 · 19 Des 2026</p>`); break;
-    case 'sw': toast('Service Worker: ' + swText()); break;
-    case 'settings': Router.go('#/settings'); break;
-    case 'sync': openSync(); break;
-  }
-}
-function confirmReset(){
-  Sheet.open('Hapus Semua Data', `
-    <p class="small">Tindakan ini menghapus <b>semua kontak & favorit</b> dari perangkat. Tidak dapat dibatalkan.</p>
-    <div class="row-btns">
-      <button class="btn btn-secondary" data-close>Batal</button>
-      <button class="btn btn-danger" id="wipeYes">Ya, Hapus</button>
-    </div>`);
-  $('#wipeYes').addEventListener('click', () => {
-    Store.wipe(); Store.save();
-    Sheet.close(); toast('Semua data dihapus');
-    Router.go('#/t/kontak');
-  });
-}
-
-/* ---------- Sheet helper ---------- */
-const Sheet = {
-  open(title, html){
-    $('#sheetTitle').textContent = title;
-    $('#sheetBody').innerHTML = html;
-    $('#sheet').classList.remove('hidden');
-  },
-  close(){ $('#sheet').classList.add('hidden'); }
-};
-
-/* ---------- Add sheet (4 opsi) ---------- */
-function openAdd(){
-  Sheet.open('Tambah Kontak', `
-    <p class="muted small">Pilih cara menambahkan kontak baru</p>
-    <div class="opt-grid">
-      <button class="opt" data-opt="manual"><span class="opt-ico">⌨️</span><b>Isi Manual</b><small>Ketik nama, nomor, email sendiri</small></button>
-      <button class="opt" data-opt="import"><span class="opt-ico">📂</span><b>Impor dari File</b><small>.vcf / vCard dari perangkat lain</small></button>
-      <button class="opt" data-opt="scan"><span class="opt-ico">📇</span><b>Scan Kartu Nama</b><small>OCR otomatis isi field</small></button>
-      <button class="opt" data-opt="sync"><span class="opt-ico">☁️</span><b>Sinkron dari Akun</b><small>Google, iCloud, Exchange</small></button>
-    </div>`);
-  $$('#sheetBody [data-opt]').forEach(b => b.addEventListener('click', () => {
-    const o = b.dataset.opt;
-    Sheet.close();
-    if (o === 'manual') Router.go('#/add');
-    else if (o === 'import') $('#importFile').click();
-    else if (o === 'scan') openScan();
-    else openSync();
-  }, { passive: true }));
-}
-
-/* ---------- Scan kartu nama (simulasi OCR) ---------- */
-function openScan(){
-  Sheet.open('Scan Kartu Nama', `
-    <p class="muted small">Foto atau pilih gambar kartu nama — OCR akan mengisi field otomatis (simulasi).</p>
-    <div class="scan-preview" id="scanPreview">📇<span>Belum ada gambar</span></div>
-    <div class="scan-status muted" id="scanStatus"></div>
-    <button class="btn btn-primary" id="scanPick">Ambil / Pilih Foto Kartu</button>`);
-  $('#scanPick').addEventListener('click', () => $('#scanFile').click(), { passive: true });
-}
-
-/* ---------- Sinkron akun (simulasi) ---------- */
-function openSync(){
-  Sheet.open('Sinkron dari Akun', `
-    <p class="muted small">Simulasi penarikan kontak dari akun cloud (Google / iCloud / Exchange).</p>
-    <div class="scan-status muted" id="syncStatus"></div>
-    <button class="btn btn-primary" id="syncGo">Tarik Kontak (simulasi)</button>`);
-  $('#syncGo').addEventListener('click', () => {
-    $('#syncStatus').textContent = 'Menghubungi server…';
-    setTimeout(() => {
-      const extra = [
-        { name:'Rina Cloud', phone:'+628991122334', email:'rina@cloud.id' },
-        { name:'Andi Cloud', phone:'+628995566777', group:'Kantor' },
-      ];
-      let n = 0;
-      for (const c of extra)
-        if (!STATE.contacts.some(x => x.phone === c.phone)){ STATE.contacts.push({ id: uid(), ...c }); n++; }
-      Store.save();
-      $('#syncStatus').textContent = 'Selesai: ' + n + ' kontak baru';
-      render();
-      toast(n ? n + ' kontak disinkronkan' : 'Tidak ada kontak baru');
-      setTimeout(Sheet.close, 600);
-    }, 1400);
-  }, { passive: true });
-}
-
-/* ---------- vCard (FIX: foto base64 tampil) ---------- */
+/* ---------- vCard dengan dukungan foto ---------- */
 const VCard = {
-  parse(text){
-    text = text.replace(/\r\n[ \t]/g, '').replace(/\n[ \t]/g, ''); // unfolding
+  parse(text) {
     const out = [];
-    for (const block of text.split(/END:VCARD/i)){
+    for (const block of text.split(/END:VCARD/i)) {
       if (!/BEGIN:VCARD/i.test(block)) continue;
       const c = { id: uid() };
-      for (const line of block.split(/\r?\n/)){
-        if (!line || /^BEGIN:VCARD/i.test(line)) continue;
-        const idx = line.indexOf(':');
-        if (idx < 0) continue;
-        const key = line.slice(0, idx).toUpperCase();
-        const val = line.slice(idx + 1);
-        if (key.includes('FN')) c.name = this.decode(val);
-        else if (key === 'N' && !c.name){
-          const p = val.split(';');
-          c.name = this.decode([p[1], p[0]].filter(Boolean).join(' '));
-        }
-        else if (key.includes('TEL') && !c.phone) c.phone = val.replace(/[^+\d]/g, '');
-        else if (key.includes('EMAIL') && !c.email) c.email = this.decode(val);
-        else if (key.includes('ORG') && !c.organization) c.organization = this.decode(val.split(';')[0]);
-        else if (key.includes('ADR') && !c.address) c.address = this.decode(val.split(';').filter(s => s.trim()).join(', '));
-        else if (key.includes('PHOTO') && !c.photo) c.photo = this.parsePhoto(key, val);
+      let cont = '';
+      for (const raw of block.split(/\r?\n/)) {
+        if (!raw.trim()) continue;
+        if (/^\s/.test(raw)) { cont += raw.replace(/\s/g, ''); continue; }
+        const i = raw.indexOf(':');
+        if (i < 0) continue;
+        const key = raw.slice(0, i).toUpperCase(), val = raw.slice(i + 1);
+        if (key.startsWith('FN')) c.name = val.trim();
+        else if (key.startsWith('N') && !c.name) c.name = val.split(';').filter(Boolean).join(' ');
+        else if (key.startsWith('TEL')) c.phone = val.replace(/[^+\d]/g, '');
+        else if (key.startsWith('EMAIL')) c.email = val.trim();
+        else if (key.startsWith('ORG')) c.organization = val.split(';')[0];
+        else if (key.startsWith('ADR')) c.address = val.split(';').filter(Boolean).join(', ');
+        else if (key.startsWith('PHOTO')) c.photo = this.photo(key, val, cont);
+        cont = '';
       }
-      if (c.name || c.phone) out.push(c);
+      if (c.name) out.push(c);
     }
     return out;
   },
-  parsePhoto(key, val){
-    const k = key.toUpperCase();
-    if (k.includes('ENCODING=B') || k.includes('ENCODING=BASE64')){
-      const type = k.includes('TYPE=PNG') ? 'png' : 'jpeg';
-      return `data:image/${type};base64,` + val.replace(/\s/g, '');
-    }
+  photo(key, val, cont) {
+    const clean = (s) => s.replace(/\s/g, '');
     if (val.startsWith('data:')) return val;
-    if (k.includes('VALUE=URI')) return val;
-    if (/^[A-Za-z0-9+/=]+$/.test(val.replace(/\s/g, '')) && val.length > 100)
-      return 'data:image/jpeg;base64,' + val.replace(/\s/g, '');
+    if (/ENCODING=(B|BASE64)/.test(key)) {
+      const type = /TYPE=PNG/.test(key) ? 'png' : /TYPE=GIF/.test(key) ? 'gif' : 'jpeg';
+      return `data:image/${type};base64,` + clean(val) + clean(cont || '');
+    }
+    if (/VALUE=URI/.test(key)) return val.trim();
+    if (clean(val).length > 120 && /^[A-Za-z0-9+/=]+$/.test(clean(val))) return 'data:image/jpeg;base64,' + clean(val);
     return null;
   },
-  decode(s){
-    return String(s || '').replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-  },
-  exportAll(){
-    if (!STATE.contacts.length){ toast('Tidak ada kontak'); return; }
-    const vc = STATE.contacts.map(c => {
-      let v = 'BEGIN:VCARD\nVERSION:3.0\n' + `FN:${c.name || ''}\n`;
-      if (c.phone) v += `TEL;TYPE=CELL:${c.phone}\n`;
-      if (c.email) v += `EMAIL:${c.email}\n`;
-      if (c.organization) v += `ORG:${c.organization}\n`;
-      if (c.address) v += `ADR;TYPE=HOME:;;${c.address}\n`;
-      if (c.telegram) v += `NOTE:Telegram: ${c.telegram}\n`;
-      if (c.photo && c.photo.startsWith('data:image/')){
+  exportAll() {
+    if (!S.contacts.length) return toast('Tidak ada kontak untuk diekspor');
+    const body = S.contacts.map(c => {
+      let v = 'BEGIN:VCARD\r\nVERSION:3.0\r\n' + `FN:${c.name || ''}\r\n`;
+      if (c.phone) v += `TEL;TYPE=CELL:${c.phone}\r\n`;
+      if (c.email) v += `EMAIL:${c.email}\r\n`;
+      if (c.organization) v += `ORG:${c.organization}\r\n`;
+      if (c.address) v += `ADR;TYPE=HOME:;;${c.address.replace(/,/g, ';')}\r\n`;
+      if (c.group) v += `NOTE:Grup ${c.group}\r\n`;
+      if (c.photo && c.photo.startsWith('data:image/')) {
         const [meta, b64] = c.photo.split(',');
-        v += `PHOTO;ENCODING=b;TYPE=${meta.includes('png') ? 'PNG' : 'JPEG'}:${b64}\n`;
+        v += `PHOTO;ENCODING=b;TYPE=${meta.includes('png') ? 'PNG' : 'JPEG'}:${b64}\r\n`;
       }
-      return v + 'END:VCARD\n';
+      return v + 'END:VCARD\r\n';
     }).join('');
-    const url = URL.createObjectURL(new Blob([vc], { type: 'text/vcard' }));
-    const a = Object.assign(document.createElement('a'), { href: url, download: 'kontak.vcf' });
-    a.click(); URL.revokeObjectURL(url);
-    toast(STATE.contacts.length + ' kontak diekspor');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([body], { type: 'text/vcard' }));
+    a.download = `kontak_${new Date().toISOString().slice(0, 10)}.vcf`;
+    a.click(); URL.revokeObjectURL(a.href);
+    toast(S.contacts.length + ' kontak diekspor');
   },
-  import(file){
-    const rd = new FileReader();
-    rd.onload = () => {
-      const list = this.parse(rd.result);
-      if (!list.length){ toast('Tidak ada kontak valid di file'); return; }
-      STATE.contacts.push(...list);
-      Store.save(); render();
-      toast(list.length + ' kontak diimpor');
+  import(file) {
+    const r = new FileReader();
+    r.onload = () => {
+      const list = this.parse(r.result);
+      if (!list.length) return toast('Tidak ada kontak valid di file');
+      S.contacts.push(...list);
+      list.forEach(c => { if (c.group && !S.groups.includes(c.group)) S.groups.push(c.group); });
+      DB.save(); toast(list.length + ' kontak diimpor');
+      Router.render(S.view, S.params);
     };
-    rd.readAsText(file);
-  }
+    r.readAsText(file);
+  },
 };
 
-/* ---------- SW & Install ---------- */
-function swText(){
-  if (!('serviceWorker' in navigator)) return 'tidak didukung';
-  return navigator.serviceWorker.controller ? 'aktif ✓' : 'menunggu…';
+/* ---------- OCR & Sinkron (demo) ---------- */
+const OCR_POOL = [
+  { name: 'Rina Kartika',  phone: '+6281345678901', email: 'rina.kartika@contoh.id', organization: 'CV Semangat Jaya' },
+  { name: 'Andi Prasetyo', phone: '+6282298765432', email: 'andi.p@contoh.id',       organization: 'PT Karya Kita' },
+  { name: 'Maya Anggraini',phone: '+6285712349876', email: 'maya.a@contoh.id',       organization: 'Studio Maya' },
+];
+function syncDemo(provider) {
+  const add = [
+    { name: 'Harto Wijaya',  phone: '+628111222333' },
+    { name: 'Lia Mamanding', phone: '+628444555666' },
+  ].map(c => ({ id: uid(), ...c, group: 'Sinkron ' + provider }));
+  S.contacts.push(...add);
+  if (!S.groups.includes(add[0].group)) S.groups.push(add[0].group);
+  DB.save();
+  return add.length;
 }
-function updateSwStatus(){
-  const el = $('#swStatus');
-  if (el) el.textContent = swText();
-  if ('serviceWorker' in navigator)
-    navigator.serviceWorker.ready.then(() => {
-      const e2 = $('#swStatus');
-      if (e2) e2.textContent = 'aktif ✓';
-    }).catch(() => {});
-}
-function doInstall(){
-  if (STATE.installPrompt){ STATE.installPrompt.prompt(); STATE.installPrompt = null; }
-  else toast('Menu browser → "Tambahkan ke Layar Utama"');
-}
+
+/* ---------- Actions ---------- */
+const Actions = {
+  openAdd: () => Modal.show('Tambah Kontak', `
+    <ul class="menu-list">
+      <li class="menu-item" data-action="addManual"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg><div>Isi Manual<span class="desc">Ketik nama, nomor, email sendiri</span></div></li>
+      <li class="menu-item" data-action="import"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z"/></svg><div>Impor dari File<span class="desc">.vcf / vCard dari perangkat lain</span></div></li>
+      <li class="menu-item" data-action="addScan"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M4 4h6V2H2v8h2V4zm16 0v6h2V2h-8v2h6zM4 20v-6H2v8h8v-2H4zm16 0h-6v2h8v-8h-2v6z"/></svg><div>Scan Kartu Nama<span class="desc">OCR otomatis isi field (demo)</span></div></li>
+      <li class="menu-item" data-action="sync"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg><div>Sinkron dari Akun<span class="desc">Google, iCloud, Exchange (demo)</span></div></li>
+    </ul>`),
+  addManual: () => { Modal.hide(); Router.go('add'); },
+  addScan:   () => { Modal.hide(); Router.go('scan'); },
+  import:    () => { Modal.hide(); $('#importFile').click(); },
+  export:    () => VCard.exportAll(),
+  sortToggle:() => { S.sortAsc = !S.sortAsc; updateKontakList(); },
+  openGroup: (el) => Router.go('grup-detail', { id: el.dataset.value }),
+  newGroup:  () => { const g = prompt('Nama grup baru:'); if (g && g.trim() && !S.groups.includes(g.trim())) { S.groups.push(g.trim()); DB.save(); Router.render('grup'); } },
+  call:      (el) => { location.href = 'tel:' + el.dataset.value; },
+  wa:        (el) => window.open('https://wa.me/' + el.dataset.value.replace(/\D/g, ''), '_blank'),
+  telegram:  (el) => window.open(el.dataset.value, '_blank'),
+  video:     ()   => window.open('https://meet.google.com/new', '_blank'),
+  demo:      ()   => toast('Fitur demo (MVP)'),
+  fav:       ()   => { const id = S.params.id; S.favorites.has(id) ? S.favorites.delete(id) : S.favorites.add(id); DB.save(); toast(S.favorites.has(id) ? 'Ditandai favorit' : 'Dihapus dari favorit'); Router.render('detail', S.params); },
+  delete:    ()   => { if (!confirm('Hapus kontak ini?')) return; S.contacts = S.contacts.filter(c => c.id !== S.params.id); S.favorites.delete(S.params.id); DB.save(); toast('Kontak dihapus'); Router.go('kontak'); },
+  cancel:    ()   => history.back(),
+  editProfile:()  => Router.go('edit', { id: 'me' }),
+  openSettings:() => Router.go('settings'),
+  toggleDark:()   => { S.dark = !S.dark; localStorage.setItem('darkMode', S.dark); document.body.classList.toggle('dark', S.dark); Router.render(S.view, S.params); },
+  install:   async () => {
+    if (S.deferred) { S.deferred.prompt(); const r = await S.deferred.userChoice; toast(r.outcome === 'accepted' ? 'Aplikasi dipasang' : 'Dibatalkan'); S.deferred = null; }
+    else toast('Tip: menu browser → "Add to Home Screen". Di iPhone: Share → "Add to Home Screen".');
+  },
+  sync:      () => Modal.show('Sinkron dari Akun', `
+    <p style="padding:0 20px 10px;font-size:13px;color:var(--text-muted)">Simulasi penarikan kontak dari akun cloud.</p>
+    <ul class="menu-list">
+      <li class="menu-item" data-action="syncPick" data-value="Google"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z"/></svg>Google</li>
+      <li class="menu-item" data-action="syncPick" data-value="iCloud"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>iCloud</li>
+      <li class="menu-item" data-action="syncPick" data-value="Exchange"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4-8 5-8-5V6l8 5 8-5v2z"/></svg>Exchange</li>
+    </ul>`),
+  syncPick:  (el) => {
+    const p = el.dataset.value;
+    Modal.show('Sinkron dari Akun', `<div class="spinner"></div><p class="center">Menghubungkan ke ${esc(p)}…</p>`);
+    setTimeout(() => { const n = syncDemo(p); Modal.forceHide(); toast(n + ' kontak disinkron (demo)'); Router.render(S.view, S.params); }, 1100);
+  },
+  scanPick:  () => $('#scanFile').click(),
+  seed:      () => { if (!confirm('Ganti semua data dengan data contoh?')) return; seed(); toast('Data contoh dimuat'); Router.go('kontak'); },
+  reset:     () => Modal.show('Hapus Semua Data', `
+    <p style="padding:0 20px 16px;font-size:14px">Semua kontak, favorit, grup, dan profil akan dihapus permanen dari perangkat ini.</p>
+    <div class="row" style="padding:0 20px">
+      <button class="btn btn-secondary" style="flex:1" data-close-modal>Batal</button>
+      <button class="btn btn-danger" style="flex:1" data-action="resetYes">Ya, Hapus</button>
+    </div>`),
+  resetYes:  () => { DB.wipe(); DB.save(); localStorage.setItem('kontak_seeded', '1'); Modal.forceHide(); toast('Semua data dihapus'); Router.go('kontak'); },
+  about:     () => Modal.show('Tentang Kontak', `
+    <div style="padding:0 20px;font-size:14px;line-height:1.6;color:var(--text-muted)">
+      <p style="color:var(--text);font-weight:600;margin-bottom:8px">Kontak v1.3.0</p>
+      <p>Prototype PWA aplikasi kontak. Semua data disimpan di localStorage perangkatmu — tidak dikirim ke server mana pun.</p>
+      <p style="margin-top:8px">Fitur Scan Kartu Nama dan Sinkron Akun adalah simulasi untuk keperluan MVP.</p>
+      <p style="margin-top:12px;font-size:12px">Service Worker: <span data-sw-status>—</span> · © 2026</p>
+    </div>`),
+};
+
+/* ---------- Delegasi klik global ---------- */
+document.addEventListener('click', (e) => {
+  if (e.target.id === 'modal' || e.target.closest('[data-close-modal]')) { Modal.hide(); return; }
+  const act = e.target.closest('[data-action]');
+  if (act) { e.preventDefault(); const fn = Actions[act.dataset.action]; if (fn) fn(act); return; }
+  const op = e.target.closest('[data-open]');
+  if (op) { Router.go('detail', { id: op.dataset.open }); return; }
+  const tb = e.target.closest('[data-tab]');
+  if (tb) { Router.go(tb.dataset.tab); return; }
+});
+$('#btnBack').addEventListener('click', () => history.back());
+$('#btnEdit').addEventListener('click', () => Router.go('edit', { id: S.params.id }));
+$('#btnMore').addEventListener('click', () => Router.go('settings'));
+
+/* File inputs */
+$('#importFile').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) VCard.import(f); e.target.value = ''; });
+$('#scanFile').addEventListener('change', (e) => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  const r = new FileReader();
+  r.onload = () => {
+    const pv = $('#scanPreview'), st = $('#scanStatus');
+    if (pv) pv.innerHTML = `<img src="${r.result}" alt="">`;
+    if (st) st.innerHTML = '<div class="spinner" style="margin:0 auto 6px"></div>Mendeteksi kartu…';
+    setTimeout(() => {
+      S.formDraft = OCR_POOL[Math.floor(Math.random() * OCR_POOL.length)];
+      toast('OCR selesai (demo) — periksa hasil isian');
+      Router.go('add');
+    }, 1300);
+  };
+  r.readAsDataURL(f);
+});
+
+/* Install prompt & SW status */
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.deferred = e; });
+if ('serviceWorker' in navigator) navigator.serviceWorker.ready.then(() => { S.swStatus = 'aktif ✓'; $$('[data-sw-status]').forEach(el => el.textContent = S.swStatus); });
 
 /* ---------- Init ---------- */
-function init(){
-  document.body.classList.toggle('dark', STATE.dark);
-  Store.load();
-  if (localStorage.getItem('kontak_seeded') === null){
-    seed(); localStorage.setItem('kontak_seeded', '1');
-  }
-
-  $('#btnBack').addEventListener('click', () => history.back(), { passive: true });
-  $('#btnEdit').addEventListener('click', () => {
-    const r = Router.parse();
-    if (r.view === 'detail') Router.go('#/edit/' + r.id);
-  }, { passive: true });
-  $('#btnMore').addEventListener('click', () => Router.go('#/settings'), { passive: true });
-  $('#fab').addEventListener('click', openAdd, { passive: true });
-  $$('#tabbar .tab').forEach(b =>
-    b.addEventListener('click', () => Router.go('#/t/' + b.dataset.tab), { passive: true }));
-  $('#sheet').addEventListener('click', (e) => {
-    if (e.target.id === 'sheet' || e.target.closest('[data-close]')) Sheet.close();
-  });
-  $('#importFile').addEventListener('change', (e) => {
-    const f = e.target.files[0]; e.target.value = '';
-    if (f) VCard.import(f);
-  });
-  $('#scanFile').addEventListener('change', (e) => {
-    const f = e.target.files[0]; e.target.value = '';
-    if (!f) return;
-    const rd = new FileReader();
-    rd.onload = () => {
-      const pv = $('#scanPreview'), st = $('#scanStatus');
-      if (pv) pv.innerHTML = `<img src="${rd.result}" alt="">`;
-      if (st) st.textContent = 'Mendeteksi kartu…';
-      setTimeout(() => {
-        STATE.prefill = {
-          name:'Ir. Rina Kartika, M.T.', phone:'+6281122334455',
-          email:'rina.k@contoh.co.id', organization:'PT Kartika Teknik',
-          address:'Jl. Melati No. 12, Bandung', group:'Kantor',
-        };
-        Sheet.close();
-        toast('OCR selesai (simulasi) — periksa field');
-        Router.go('#/add');
-      }, 1500);
-    };
-    rd.readAsDataURL(f);
-  });
-  window.addEventListener('beforeinstallprompt', (e) => {
-    e.preventDefault(); STATE.installPrompt = e;
-  });
-
-  if ('serviceWorker' in navigator)
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
-
-  Router.init();
-}
-init();
+document.body.classList.toggle('dark', S.dark);
+DB.load();
+if (!localStorage.getItem('kontak_seeded')) { seed(); localStorage.setItem('kontak_seeded', '1'); }
+const st0 = parseHash();
+history.replaceState(st0, '');
+Router.render(st0.view, st0.params);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 })();
